@@ -1,247 +1,266 @@
-import oci
+"""Single Osaka job. Files in the checkout's persistent, private .oci-state/."""
+import argparse
+import json
 import os
+import sys
 import time
-import datetime
+import uuid
+from pathlib import Path
 
-# ╔══════════════════════════════════════════════════════╗
-# ║  Target : VM.Standard.A1.Flex (ARM)                  ║
-# ║  Spec   : 2 OCPU / 12 GB RAM / 100 GB disk (default) ║
-# ║  Arch   : ARM (Ampere)                               ║
-# ║  Tier   : Oracle Always Free                         ║
-# ║  OS     : Canonical Ubuntu 24.04 (UBUNTU_VERSION)    ║
-# ╚══════════════════════════════════════════════════════╝
+import oci
 
-# ─── Configuration ───────────────────────────────────────
-INSTANCE_NAME = "arm-server"
-UBUNTU_VERSION = "24.04"  # OS for the new instance: "24.04" (default), "26.04" or "22.04"
-ARM_OCPUS = 2
-ARM_MEMORY_IN_GBS = 12
-BOOT_VOLUME_SIZE_IN_GBS = 100
-RETRY_INTERVAL = 90  # seconds
-# ────────────────────────────────────────────────────────
+from osaka import Cloud, NAME, REGION, SHAPE, SPECS, Guard, capacity_error
 
-# ─── OCI Authentication ──────────────────────────────────
-# [Local] Create a config file at ~/.oci/config (format: see README.md)
-#   key_file            -> your OCI API private key (.pem)
-#   ssh_public_key_file -> your SSH public key (.pub), installed on the new instance
-#
-# [GitHub Actions] No config file needed
-#   The workflow auto-creates it from GitHub Secrets — see README.md
-# ────────────────────────────────────────────────────────
-config = oci.config.from_file()
-
-# Resources are created in the tenancy (root compartment) from the OCI config
-COMPARTMENT_ID = config["tenancy"]
+BASE = Path(__file__).resolve().parent / ".oci-state"
+DURATION = 72 * 3600
+INTERVAL = 300
+POLL = 60
+TERMINAL = {"DONE", "STOPPED", "EXPIRED"}
+CONFIRM = "--confirm-free-budget"
 
 
-def load_ssh_public_key():
-    """Read the SSH public key from the file set by ssh_public_key_file in the OCI config."""
-    path = config.get("ssh_public_key_file")
-    if not path:
-        raise SystemExit(
-            "No SSH public key: add ssh_public_key_file=<path to your .pub file> to your OCI config "
-            "(GitHub Actions: add the OCI_SSH_PUBLIC_KEY GitHub Secret)."
-        )
-    path = os.path.expanduser(path)
+def log(message):
+    print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), message, flush=True)
+
+
+def claim(file):
+    # OS releases the lock when Muse kills a worker, including an unclean exit.
     try:
-        with open(path, encoding="utf-8-sig") as f:  # utf-8-sig also strips a BOM added by Notepad
-            key = f.read().strip()
-    except OSError as e:
-        raise SystemExit(f"Cannot read SSH public key file {path}: {e}")
-    if not key:
-        raise SystemExit(
-            f"SSH public key file is empty: {path} "
-            "(GitHub Actions: check the OCI_SSH_PUBLIC_KEY GitHub Secret)."
-        )
-    if "PRIVATE KEY" in key:
-        raise SystemExit(
-            f"{path} is a private key. Point ssh_public_key_file to your .pub file "
-            "(GitHub Actions: put the .pub contents in the OCI_SSH_PUBLIC_KEY GitHub Secret)."
-        )
-    return key
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        raise Guard("Another worker holds the lock, or locking is unavailable.") from exc
 
 
-SSH_PUBLIC_KEY = load_ssh_public_key()
+def save(folder, state):
+    tmp = folder / "state.tmp"
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(state, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, folder / "state.json")
+    if os.name == "posix":
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
-def get_availability_domain():
-    identity = oci.identity.IdentityClient(config)
-    ads = identity.list_availability_domains(COMPARTMENT_ID).data
-    return ads[0].name
+def read_state(folder):
+    path = folder / "state.json"
+    if not path.exists():
+        if (folder / "state.tmp").exists():
+            raise Guard("Incomplete state. Inspect OCI before starting a new job.")
+        return None
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or state.get("schema") != 1:
+        raise Guard("Invalid job file. Inspect OCI manually.")
+    return state
 
 
-def get_ubuntu_arm_image():
-    compute = oci.core.ComputeClient(config)
-    images = compute.list_images(
-        COMPARTMENT_ID,
-        operating_system="Canonical Ubuntu",
-        operating_system_version=UBUNTU_VERSION,
-        shape="VM.Standard.A1.Flex",
-        sort_by="TIMECREATED",
-        sort_order="DESC",
-    ).data
-    if not images:
-        raise Exception(f"Ubuntu {UBUNTU_VERSION} ARM image not found")
-    return images[0].id
+def begin(scope, now):
+    return dict(schema=1, job=uuid.uuid4().hex, scope=scope, started=now,
+                deadline=now + DURATION, phase="READY", attempts=0, misses=0,
+                throttles=0, next_at=now, pending=None, instance_id=None)
 
 
-def create_vcn_and_subnet():
-    network = oci.core.VirtualNetworkClient(config)
-    # Read-only lookups retry temporary errors (timeouts, 429, 5xx) with the SDK's
-    # default strategy, so a brief OCI hiccup at startup doesn't stop the script.
-    # Wrong OCIDs or keys (401/404) are not retried and still fail immediately.
-    retry = oci.retry.DEFAULT_RETRY_STRATEGY
-
-    # Check if VCN already exists
-    vcns = network.list_vcns(
-        COMPARTMENT_ID, display_name="retry-vcn", retry_strategy=retry
-    ).data
-    if vcns:
-        vcn = vcns[0]
-        print(f"Using existing VCN: {vcn.id}")
-    else:
-        vcn = network.create_vcn(
-            oci.core.models.CreateVcnDetails(
-                compartment_id=COMPARTMENT_ID,
-                display_name="retry-vcn",
-                cidr_block="10.0.0.0/16",
-            )
-        ).data
-        print(f"Created VCN: {vcn.id}")
-
-        # Create Internet Gateway
-        ig = network.create_internet_gateway(
-            oci.core.models.CreateInternetGatewayDetails(
-                compartment_id=COMPARTMENT_ID,
-                vcn_id=vcn.id,
-                display_name="retry-ig",
-                is_enabled=True,
-            )
-        ).data
-
-        # Update route table to allow outbound traffic
-        network.update_route_table(
-            vcn.default_route_table_id,
-            oci.core.models.UpdateRouteTableDetails(
-                route_rules=[
-                    oci.core.models.RouteRule(
-                        destination="0.0.0.0/0",
-                        network_entity_id=ig.id,
-                    )
-                ]
-            ),
-        )
-
-        # Open inbound ports: SSH / HTTP / HTTPS (add more ports to this list if needed)
-        security_lists = network.list_security_lists(
-            COMPARTMENT_ID, vcn_id=vcn.id, retry_strategy=retry
-        ).data
-        if security_lists:
-            existing_egress = security_lists[0].egress_security_rules
-            new_ingress = []
-            for port in [22, 80, 443]:
-                new_ingress.append(
-                    oci.core.models.IngressSecurityRule(
-                        protocol="6",
-                        source="0.0.0.0/0",
-                        tcp_options=oci.core.models.TcpOptions(
-                            destination_port_range=oci.core.models.PortRange(
-                                min=port, max=port
-                            )
-                        ),
-                    )
-                )
-            network.update_security_list(
-                security_lists[0].id,
-                oci.core.models.UpdateSecurityListDetails(
-                    ingress_security_rules=new_ingress,
-                    egress_security_rules=existing_egress,
-                ),
-            )
-
-    # Check if subnet already exists
-    subnets = network.list_subnets(
-        COMPARTMENT_ID, vcn_id=vcn.id, display_name="retry-subnet", retry_strategy=retry
-    ).data
-    if subnets:
-        subnet = subnets[0]
-        print(f"Using existing subnet: {subnet.id}")
-    else:
-        subnet = network.create_subnet(
-            oci.core.models.CreateSubnetDetails(
-                compartment_id=COMPARTMENT_ID,
-                vcn_id=vcn.id,
-                display_name="retry-subnet",
-                cidr_block="10.0.0.0/24",
-                prohibit_public_ip_on_vnic=False,
-            )
-        ).data
-        print(f"Created subnet: {subnet.id}")
-
-    return subnet.id
+def summary(state, *, private=False):
+    if state is None:
+        return "No local job."
+    fields = ("phase", "attempts", "misses", "throttles", "started", "deadline",
+              "next_at", "last_event")
+    if private:
+        fields += ("public_ip",)
+    return json.dumps({k: state[k] for k in fields if k in state}, ensure_ascii=False)
 
 
-def try_create_instance(subnet_id, ad_name, image_id):
-    compute = oci.core.ComputeClient(config)
-    instance = compute.launch_instance(
-        oci.core.models.LaunchInstanceDetails(
-            compartment_id=COMPARTMENT_ID,
-            display_name=INSTANCE_NAME,
-            availability_domain=ad_name,
-            shape="VM.Standard.A1.Flex",
-            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                ocpus=ARM_OCPUS,
-                memory_in_gbs=ARM_MEMORY_IN_GBS,
-            ),
-            source_details=oci.core.models.InstanceSourceViaImageDetails(
-                image_id=image_id,
-                boot_volume_size_in_gbs=BOOT_VOLUME_SIZE_IN_GBS,
-            ),
-            create_vnic_details=oci.core.models.CreateVnicDetails(
-                subnet_id=subnet_id,
-                assign_public_ip=True,
-            ),
-            metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-        )
-    ).data
-    return instance
+def update(folder, state, phase, event, delay=0):
+    now = int(time.time())
+    state.update(phase=phase, next_at=now + delay, last_event=event, updated=now)
+    save(folder, state)
+    log(f"{phase} #{state['attempts']} {event}" + (f" (+{delay}s)" if delay else ""))
+
+
+def failure(err):
+    # SDK exceptions may contain headers, IDs, full request bodies and paths.
+    if isinstance(err, Guard):
+        return str(err)
+    if isinstance(err, oci.exceptions.ServiceError):
+        return f"OCI HTTP {err.status} {err.code}, request ID {err.request_id}"
+    return f"{type(err).__name__}: review credentials, network and state locally."
+
+
+def stopped(folder, state):
+    if (folder / "STOP").exists():
+        update(folder, state, "STOPPED", "Stop requested. Existing resources untouched.")
+        return True
+    if time.time() >= state["deadline"]:
+        update(folder, state, "EXPIRED", "72h deadline reached. Inspect OCI.")
+        return True
+    return False
+
+
+def observe(cloud, folder, state, instance):
+    pending = state["pending"]
+    if not pending or (state["instance_id"] and instance.id != state["instance_id"]):
+        raise Guard("Unexpected instance. Inspect OCI before continuing.")
+    state["instance_id"] = instance.id
+    save(folder, state)
+    if instance.lifecycle_state in ("PROVISIONING", "STARTING"):
+        update(folder, state, "VERIFYING", instance.lifecycle_state, POLL)
+        return
+    if instance.lifecycle_state != "RUNNING":
+        raise Guard(f"Instance in {instance.lifecycle_state}. Inspect OCI.")
+    ip = cloud.verify(instance, pending)
+    if not ip:
+        if time.time() - pending["sent_at"] >= 1800:
+            raise Guard("Missing public IP or boot attachment after 30 min. Inspect OCI.")
+        update(folder, state, "VERIFYING", "Waiting for boot volume and public IP", POLL)
+        return
+    state["public_ip"] = ip
+    update(folder, state, "DONE", f"RUNNING {pending['cpu']} OCPU / {pending['cpu'] * 6} GB, 50 GB boot")
+
+
+def step(cloud, folder, state):
+    """At most one LaunchInstance call. Never infer failure from an empty list."""
+    existing = cloud.find(state)
+    if existing:
+        observe(cloud, folder, state, existing)
+        return
+    if state["pending"] or state["instance_id"]:
+        raise Guard("Previous request unresolved. Check instances, work requests and audit logs.")
+    cpu = SPECS[state["misses"] % len(SPECS)]
+    image, ad = cloud.preflight(cpu)
+    details = cloud.details(state["job"], cpu, image.id, ad)
+    if stopped(folder, state):
+        return
+    if cloud.find(state):
+        raise Guard("Instance appeared during preflight. Inspect OCI.")
+
+    # Durable intent BEFORE sending. A lost reply, kill or failed disk write
+    # must never turn into a second logical creation request.
+    intent = dict(token=uuid.uuid4().hex, sent_at=int(time.time()), cpu=cpu,
+                  ad=ad, image=image.id)
+    state["pending"] = intent
+    state["attempts"] += 1
+    update(folder, state, "SUBMITTING", f"{cpu} OCPU / {cpu * 6} GB")
+    if stopped(folder, state):
+        return
+    try:
+        result = cloud.launch(details, intent["token"])
+    except oci.exceptions.ServiceError as err:
+        if capacity_error(err):
+            state["pending"] = None
+            state["misses"] += 1
+            update(folder, state, "WAITING", "Out of host capacity", INTERVAL)
+            return
+        if (err.status in (401, 403, 429)
+                or (err.status == 400 and err.code in (
+                    "LimitExceeded", "QuotaExceeded", "InvalidParameter", "MissingParameter"))):
+            state["pending"] = None  # explicit rejection, same size next time
+        raise
+    if not result.id:
+        raise Guard("Launch returned no instance ID. Reconcile manually.")
+    state["instance_id"] = result.id
+    update(folder, state, "VERIFYING", "Accepted, waiting for RUNNING", POLL)
+
+
+def worker(cloud, folder, command):
+    state = read_state(folder)
+    if state is None:
+        if command != "start":
+            raise Guard("No saved job. Automatic recovery cannot create one.")
+        state = begin(cloud.scope, int(time.time()))
+        save(folder, state)
+    elif command == "start":
+        raise Guard("Job already exists. Check status first.")
+    if state["scope"] != cloud.scope:
+        raise Guard("Tenancy, compartment, subnet or SSH key changed.")
+    if state["phase"] == "PAUSED" and command != "resume":
+        raise Guard("Paused. Review status and OCI before manual resume.")
+    if command == "resume":
+        if state["phase"] != "PAUSED":
+            raise Guard("Only a paused job can be resumed. Check status.")
+        update(folder, state, "READY", "Manual resume: reconcile first")
+    while state["phase"] not in TERMINAL:
+        if stopped(folder, state):
+            break
+        wait = state["next_at"] - time.time()
+        if wait > 0:
+            time.sleep(min(wait, 5))
+            continue
+        try:
+            step(cloud, folder, state)
+        except Exception as err:
+            if isinstance(err, oci.exceptions.ServiceError) and err.status == 429:
+                state["throttles"] += 1
+                delay = min(3600, INTERVAL * 2 ** min(state["throttles"], 4))
+                hint = (err.headers or {}).get("retry-after", "")
+                if str(hint).isdigit():
+                    delay = max(delay, int(hint))
+                update(folder, state, "WAITING", "Rate limited", delay)
+                continue
+            # If a launch may have reached OCI, only a read may resolve it.
+            if state["pending"] and not state["instance_id"]:
+                try:
+                    found = cloud.find(state)
+                    if found:
+                        observe(cloud, folder, state, found)
+                        continue
+                except Exception as check_error:
+                    log(f"Reconciliation failed: {failure(check_error)}")
+            update(folder, state, "PAUSED", failure(err))
+            return 2
+    log(summary(state))
+    return 0 if state["phase"] == "DONE" else 3
 
 
 def main():
-    print("Initializing network configuration...")
-    subnet_id = create_vcn_and_subnet()
-
-    print("Fetching availability domain...")
-    ad_name = get_availability_domain()
-    print(f"AD: {ad_name}")
-
-    print(f"Fetching Ubuntu {UBUNTU_VERSION} ARM image...")
-    image_id = get_ubuntu_arm_image()
-    print(f"Image ID: {image_id}")
-
-    attempt = 0
-    while True:
-        attempt += 1
-        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        print(f"\n[{now}] Attempt #{attempt} to create instance...")
-
-        try:
-            instance = try_create_instance(subnet_id, ad_name, image_id)
-            print(f"\n✅ Success! Instance created")
-            print(f"   ID: {instance.id}")
-            print(f"   State: {instance.lifecycle_state}")
-            print(f"   Check Oracle Cloud Console for the public IP")
-            break
-        except oci.exceptions.ServiceError as e:
-            if "Out of host capacity" in str(e) or "capacity" in str(e).lower():
-                print(f"❌ Out of capacity, retrying...")
-            else:
-                print(f"❌ API error: {e.message}, retrying...")
-        except Exception as e:
-            print(f"⚠️ Network timeout or other error, retrying... ({type(e).__name__})")
-
-        time.sleep(RETRY_INTERVAL)
+    parser = argparse.ArgumentParser(description="Osaka A1 single instance worker", allow_abbrev=False)
+    parser.add_argument("command", nargs="?", default="plan",
+                        choices=["plan", "check", "start", "watch", "resume", "status", "stop"])
+    parser.add_argument(CONFIRM, action="store_true",
+                        help="I verified pricing, usage and IAM. Authorize real launch.")
+    args = parser.parse_args()
+    if os.getenv("GITHUB_ACTIONS"):
+        raise Guard("This ARM worker does not run in GitHub Actions.")
+    if args.command == "plan":
+        print(f"OFFLINE {REGION} | {NAME} | {SHAPE} 2/12 or 1/6 | Ubuntu 24.04 ARM64")
+        print("50 GB Balanced, existing subnet, public IPv4, no fault domain, max 72h")
+        return 0
+    if args.command == "status":
+        print(summary(read_state(BASE), private=True))
+        if (BASE / "STOP").exists():
+            print("STOP present. No new requests allowed.")
+        return 0
+    if args.command == "check":
+        Cloud().check()
+        return 0
+    BASE.mkdir(mode=0o700, exist_ok=True)
+    if args.command == "stop":
+        (BASE / "STOP").touch()
+        log("STOP saved. Cancel scheduled tasks. Check OCI for in-flight requests.")
+        return 0
+    if not args.confirm_free_budget:
+        raise Guard(f"Manual approval required: {CONFIRM}.")
+    if (BASE / "STOP").exists():
+        raise Guard("STOP present. No new requests allowed.")
+    with (BASE / "worker.lock").open("a+b") as lock:
+        claim(lock)
+        return worker(Cloud(), BASE, args.command)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        log("Worker interrupted. Use stop to block scheduled restarts.")
+        sys.exit(130)
+    except Exception as exc:
+        log(failure(exc))
+        sys.exit(2)
