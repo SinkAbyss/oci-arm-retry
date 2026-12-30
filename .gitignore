@@ -7,3 +7,6 @@
 __pycache__/
 *.pyc
 *.pyo
+.venv/
+.oci-state/
+osaka-a1.log

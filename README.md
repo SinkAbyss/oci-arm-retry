@@ -1,3 +1,28 @@
+# 大阪 A1 单文件版
+
+本分支的入口是 [osaka_a1.py](osaka_a1.py)。只需这个文件和已安装的 OCI Python SDK。下面分隔线后的上游脚本和 GitHub Actions 使用另一套配置。
+
+沿用 `~/.oci/config` 或 `OCI_CONFIG_FILE` 中的 `[OSAKA]` 配置。除了常规 API 签名配置，需要 `region=ap-osaka-1`、`compartment_id`、`subnet_id` 和 `ssh_public_key_file`。脚本使用现有子网、Ubuntu 24.04 ARM64、50 GB Balanced 启动卷和公网 IPv4，启动后直接发起真实申请。
+
+### 从旧任务切换
+
+1. 在原目录备好新文件，沿用原 Python 环境。先取消会拉起旧进程的巡检。等旧任务处于缺货后的 `WAITING`，用原来的 `python oci_retry.py stop` 停止它，等进程退出。保留原目录和日志。
+2. 如果已有实例或存在结果未明的创建请求，先核对 OCI。确认没有在途创建且没有其他副本在跑，再启动下方命令。新文件不读取旧任务的倒计时，不需要删除旧状态。
+3. 旧目录里的 `.oci-state/worker.lock` 可以继续用于 Linux 的 `flock`。若虚拟环境在别处，用原解释器的路径。
+
+```bash
+nohup flock -n -F .oci-state/worker.lock .venv/bin/python -u osaka_a1.py >>osaka-a1.log 2>&1 </dev/null &
+tail -n 15 osaka-a1.log
+```
+
+### 运行结果
+
+- 从 2 OCPU / 12 GB 开始，明确缺货或配额拒绝后等 90 秒，切换到 1 OCPU / 6 GB，两档交替。网络请求另耗时间。没有三天截止，停止进程即可手动结束。
+- 每轮只核对目标区间是否已有未终止的 A1。遇到网络超时或临时服务错误，同一进程复用请求令牌重试。限流时尊重更长的 `Retry-After`。凭据、权限或参数错误会显示原因并退出。
+- 日志时间为 UTC。`ACCEPTED` 表示 OCI 已受理创建，`EXISTING` 表示发现已有 A1，两种情况均退出。请在控制台确认实例达到 `RUNNING`。如选择保留外部巡检，让它识别这两种结果并停止重启。脚本自身不发送邮件，不负责宿主机重启后的恢复。
+
+---
+
 # OCI Free VM Retry Script | OCI 免費 VM 搶機腳本
 
 Automated retry scripts to claim Oracle Cloud Always Free VMs (ARM A1.Flex / x86 E2.1.Micro) via GitHub Actions — no need to keep your computer on 24/7.
